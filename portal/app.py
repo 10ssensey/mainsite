@@ -4,10 +4,12 @@ import contextlib
 import hashlib
 import hmac
 import html
+import json
 import os
 import re
 import secrets
 import sqlite3
+import subprocess
 import time
 import uuid
 from getpass import getpass
@@ -23,9 +25,13 @@ DATA = Path(os.environ.get("TENSSENSE_DATA", ROOT / "data")).resolve()
 DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
 UPLOADS = DATA / "uploads"
 UPLOADS.mkdir(mode=0o700, exist_ok=True)
+PREVIEWS = DATA / "previews"
+PREVIEWS.mkdir(mode=0o700, exist_ok=True)
 DB = DATA / "portal.sqlite3"
 SECURE = os.environ.get("TENSSENSE_INSECURE_LOCAL") != "1"
 LIMIT = 100 * 1024 * 1024
+PREVIEW_LIMIT = 30 * 1024 * 1024
+PREVIEW_MAX_SECONDS = 90
 TTL = 7 * 86400
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
@@ -58,6 +64,12 @@ def init():
         CREATE UNIQUE INDEX IF NOT EXISTS one_pending ON submissions(student,lesson) WHERE status='pending';
         CREATE TABLE IF NOT EXISTS attempts(key TEXT PRIMARY KEY, count INTEGER NOT NULL, window INTEGER NOT NULL);
         """)
+        # Add fields to existing pilot databases without resetting lesson progress.
+        c.execute("BEGIN IMMEDIATE")
+        columns={r["name"] for r in c.execute("PRAGMA table_info(lessons)")}
+        for name in ("summary","essence","preview"):
+            if name not in columns:
+                c.execute(f"ALTER TABLE lessons ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
         c.executemany("INSERT OR IGNORE INTO lessons(id,title) VALUES(?,?)",[(i,f"Урок {(i-1)%7+1}") for i in range(1,50)])
 init()
 
@@ -101,11 +113,11 @@ def csrf(u,token):
 
 def field(u): return f'<input type="hidden" name="csrf_token" value="{esc(u["csrf"])}">'
 def redirect(): return RedirectResponse("/",303)
-def page(title,body,u=None,status_code=200):
+def page(title,body,u=None,status_code=200,lesson_player=False):
     nav = '<a href="/">tenssense<span>.</span></a>'
     if u: nav+=f'<div class="nav-user">{esc(u["name"])} <form action="/logout" method="post">{field(u)}<button class="quiet">Выйти</button></form></div>'
     heartbeat = f'<script src="/static/activity.js" data-csrf="{esc(u["csrf"])}" defer></script>' if u and u["role"]=="student" else ''
-    return HTMLResponse(f'<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · tenssense</title><link rel="stylesheet" href="/static/style.css"></head><body><header>{nav}</header><main>{body}</main>{heartbeat}</body></html>',status_code=status_code)
+    return HTMLResponse(f'<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · tenssense</title><link rel="stylesheet" href="/static/style.css"></head><body><header>{nav}</header><main>{body}</main>{heartbeat}{"<script src=/static/lesson.js defer></script>" if lesson_player else ""}</body></html>',status_code=status_code)
 
 @app.middleware("http")
 async def headers(request,call_next):
@@ -172,20 +184,56 @@ def student(c,u):
     days=(now()-u["created"])//86400+1
     ntrp=esc(u["ntrp"] or "Не определён")
     card=f'<h2>Модуль {module} · Урок {(active-1)%7+1}</h2><p>Посмотри урок, выполни задание и отправь видео тренеру.</p><a class="button" href="/lesson/{active}">Продолжить →</a>' if active<=49 else '<h2>Все уроки пройдены!</h2>'
-    return page("Мой путь",f'<div class="eyebrow">ТВОЙ ПРОГРЕСС</div><h1>Привет, {esc(u["name"])}.</h1><div class="stats"><section><small>ПРОЙДЕНО</small><strong>{len(done)}<em> / 49</em></strong><progress value="{len(done)}" max="49"></progress></section><section><small>ДЕНЬ В ПРОГРАММЕ</small><strong>{days}</strong></section><section><small>ВРЕМЯ В КАБИНЕТЕ</small><strong>{u["active_seconds"]//60}<em> мин</em></strong></section><section><small>NTRP</small><strong class="ntrp">{ntrp}</strong></section></div><section class="feature panel">{card}</section><h2>Маршрут обучения</h2><section class="panel">{trail}</section>',u)
+    return page("Мой путь",f'<div class="eyebrow">ТВОЙ ПРОГРЕСС</div><h1>Привет, {esc(u["name"])}.</h1><div class="stats"><section><small>ИНДЕКС TENSSENSE</small><strong class="skill-index">{len(done)}<em> баллов</em></strong><progress aria-label="Пройдено уроков" value="{len(done)}" max="49"></progress><small class="completed-count">{len(done)} из 49 уроков</small></section><section><small>ДЕНЬ В ПРОГРАММЕ</small><strong>{days}</strong></section><section><small>ВРЕМЯ В КАБИНЕТЕ</small><strong>{u["active_seconds"]//60}<em> мин</em></strong></section><section><small>NTRP</small><strong class="ntrp">{ntrp}</strong></section></div><section class="feature panel">{card}</section><h2>Маршрут обучения</h2><section class="panel">{trail}</section>',u)
+
+def allowed_lesson(c,u,lesson_id):
+    if not 1<=lesson_id<=49: raise HTTPException(404)
+    if u["role"]=="student" and lesson_id>min(next_lesson(c,u["id"])[0],49):
+        raise HTTPException(403,"Урок пока закрыт.")
+    return c.execute("SELECT * FROM lessons WHERE id=?",(lesson_id,)).fetchone()
+
+def preview_player(l):
+    if not l["preview"]:
+        return '<div class="preview-placeholder" aria-hidden="true"><span>▶</span></div><p class="preview-caption">Минутное видео ещё не добавлено.</p>'
+    return f"""
+    <div class="round-player" data-round-player>
+        <div class="round-stage">
+            <video controls playsinline preload="metadata" src="/lesson/{l["id"]}/preview" aria-label="Краткое видео урока"></video>
+            <button type="button" class="round-toggle" aria-label="Воспроизвести краткое видео" hidden>▶</button>
+        </div>
+        <div class="round-controls" hidden>
+            <input type="range" aria-label="Позиция воспроизведения" min="0" max="100" step="0.1" value="0">
+            <output aria-live="off">0:00 / 0:00</output>
+        </div>
+        <p class="preview-error" hidden>Не удалось воспроизвести видео.</p>
+    </div>"""
 
 @app.get("/lesson/{lesson_id}")
 def lesson(r:Request,lesson_id:int):
     with db() as c:
         u=require(r,c,["student"]); active,done=next_lesson(c,u["id"])
-        if not 1<=lesson_id<=min(active,49): raise HTTPException(403,"Урок пока закрыт.")
-        l=c.execute("SELECT * FROM lessons WHERE id=?",(lesson_id,)).fetchone()
-        media=f'<iframe title="Видеоурок" src="https://www.youtube-nocookie.com/embed/{esc(l["youtube"])}" allowfullscreen></iframe><a href="https://www.youtube.com/watch?v={esc(l["youtube"])}" target="_blank" rel="noopener noreferrer">Смотреть на YouTube ↗</a>' if l["youtube"] else '<div class="empty">Тренер ещё не добавил видеоурок.</div>'
+        l=allowed_lesson(c,u,lesson_id)
+        if l["youtube"]:
+            y=esc(l["youtube"])
+            media=f'<details class="full-video" data-youtube><summary class="button">Смотреть видео <span aria-hidden="true">▶</span></summary><div class="video-content"><iframe title="Полный видеоурок" data-src="https://www.youtube-nocookie.com/embed/{y}" allow="encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe><a href="https://www.youtube.com/watch?v={y}" target="_blank" rel="noopener noreferrer">Открыть на YouTube ↗</a></div></details>'
+        else:
+            media='<div class="empty">Тренер ещё не добавил полный видеоурок.</div>'
         subs=c.execute("SELECT * FROM submissions WHERE student=? AND lesson=? ORDER BY id DESC",(u["id"],lesson_id)).fetchall()
-        history=''.join(f'<div class="submission"><b>{ {"approved":"Принято","revision":"На доработку","pending":"На проверке"}[s["status"]] }</b><p>{esc(s["feedback"])}</p><a href="/video/{s["id"]}">Моё видео</a></div>' for s in subs)
+        history=''.join(f'<div class="submission"><b>{ {"approved":"Принято · +1 балл","revision":"На доработку","pending":"На проверке"}[s["status"]] }</b><p>{esc(s["feedback"])}</p><a href="/video/{s["id"]}">Моё видео</a></div>' for s in subs)
         allow=lesson_id==active and l["youtube"] and not any(s["status"]=="pending" for s in subs)
         upload=f'<form method="post" enctype="multipart/form-data" action="/lesson/{lesson_id}/submit">{field(u)}<label>Видео задания (MP4, MOV, WebM; до 100 МБ)<input type="file" name="video" accept="video/mp4,video/quicktime,video/webm" required></label><button>Отправить тренеру</button></form>' if allow else ''
-        return page(l["title"],f'<a href="/">← Мой путь</a><div class="eyebrow">МОДУЛЬ {(lesson_id-1)//7+1} / УРОК {(lesson_id-1)%7+1}</div><h1>{esc(l["title"])}</h1><section class="panel media">{media}</section><section class="panel"><h2>Задание</h2><p>{esc(l["task"] or "Задание пока не добавлено.")}</p>{upload}{history}</section>',u)
+        points='<span class="point-award awarded">✓ +1 балл получен</span>' if lesson_id in done else '<span class="point-award">+1 балл после сдачи</span>'
+        summary=f'<section class="lesson-fact"><h3>О чём урок</h3><p>{esc(l["summary"])}</p></section>' if l["summary"] else ''
+        essence=f'<section class="lesson-fact essence"><h3>Главная суть</h3><p>{esc(l["essence"])}</p></section>' if l["essence"] else ''
+        return page(l["title"],f'<a class="back-link" href="/">← Мой путь</a><div class="lesson-heading"><div><div class="eyebrow">МОДУЛЬ {(lesson_id-1)//7+1} / УРОК {(lesson_id-1)%7+1}</div><h1>{esc(l["title"])}</h1></div>{points}</div><section class="panel lesson-overview"><div class="lesson-intro"><div class="preview-block"><h2>Урок за минуту</h2>{preview_player(l)}</div><div class="lesson-copy">{summary}{essence}</div></div></section><section class="panel media full-lesson"><h2>Полный урок</h2>{media}</section><section class="panel"><h2>Задание</h2><p>{esc(l["task"] or "Задание пока не добавлено.")}</p>{upload}{history}</section>',u,lesson_player=True)
+
+@app.get("/lesson/{lesson_id}/preview")
+def lesson_preview(r:Request,lesson_id:int):
+    with db() as c:
+        u=require(r,c)
+        l=allowed_lesson(c,u,lesson_id)
+        if not l["preview"] or not (PREVIEWS/l["preview"]).is_file(): raise HTTPException(404)
+        return FileResponse(PREVIEWS/l["preview"],media_type="video/mp4",headers={"Content-Disposition":"inline"})
 
 @app.post("/lesson/{lesson_id}/submit")
 def submit(r:Request,lesson_id:int,csrf_token:str=Form(),video:UploadFile=File()):
@@ -239,7 +287,7 @@ def coach(c,u):
     users=c.execute("SELECT * FROM users WHERE role='student' AND (? OR coach_id=?) ORDER BY name",(int(owner),u["id"])).fetchall()
     queue=c.execute("SELECT s.*,u.name,l.title FROM submissions s JOIN users u ON s.student=u.id JOIN lessons l ON l.id=s.lesson WHERE s.status='pending' AND (? OR u.coach_id=?) ORDER BY s.created",(int(owner),u["id"])).fetchall()
     cards=''.join(f'<section class="panel"><h3>{esc(s["name"])} · {esc(s["title"])}</h3><video controls preload="metadata" src="/video/{s["id"]}"></video><form method="post" action="/review/{s["id"]}">{field(u)}<label>Обратная связь<textarea name="feedback" maxlength="4000"></textarea></label><div class="actions"><button name="decision" value="approved">Принять</button><button class="quiet" name="decision" value="revision">На доработку</button></div></form></section>' for s in queue)
-    roster=''.join(f'<div class="student-row"><div><b>{esc(s["name"])}</b><small>{len(next_lesson(c,s["id"])[1])}/49 уроков</small></div><form action="/ntrp/{s["id"]}" method="post">{field(u)}<input aria-label="NTRP" name="rating" value="{esc(s["ntrp"])}" placeholder="NTRP" maxlength="8"><button class="quiet">Сохранить</button></form></div>' for s in users)
+    roster=''.join(f'<div class="student-row"><div><b>{esc(s["name"])}</b><small>Индекс: {len(next_lesson(c,s["id"])[1])} баллов · из 49</small></div><form action="/ntrp/{s["id"]}" method="post">{field(u)}<input aria-label="NTRP" name="rating" value="{esc(s["ntrp"])}" placeholder="NTRP" maxlength="8"><button class="quiet">Сохранить</button></form></div>' for s in users)
     admin='<a class="button" href="/admin">Управление уроками и доступом →</a>' if owner else ''
     return page("Кабинет тренера",f'<div class="eyebrow">{"ВЛАДЕЛЕЦ" if owner else "ТРЕНЕР"}</div><h1>Кабинет тренера</h1>{admin}<h2>На проверке · {len(queue)}</h2>{cards or "<p>Новых заданий нет.</p>"}<h2>Ученики · {len(users)}</h2><section class="panel">{roster or "Пока нет учеников."}</section>',u)
 
@@ -267,8 +315,14 @@ def admin(r:Request):
         u=require(r,c,["owner"])
         coaches=''.join(f'<option value="{x["id"]}">{esc(x["name"])}</option>' for x in c.execute("SELECT * FROM users WHERE role='coach'"))
         enroll=f'<form action="/admin/users" method="post">{field(u)}<label>Роль<select name="role"><option value="student">Ученик</option><option value="coach">Тренер</option></select></label><label>Имя<input name="name" required></label><label>Почта<input type="email" name="email" required></label><label>Начальный пароль (12+ символов)<input type="password" name="password" minlength="12" maxlength="128" required></label><label>Тренер<select name="coach_id"><option value="0">Владелец</option>{coaches}</select></label><button>Создать аккаунт</button></form>'
-        lessons=''.join(f'<details><summary>Модуль {(l["id"]-1)//7+1} · Урок {(l["id"]-1)%7+1} — {esc(l["title"])}</summary><form action="/admin/lesson/{l["id"]}" method="post">{field(u)}<label>Название<input name="title" value="{esc(l["title"])}" required maxlength="120"></label><label>Ссылка YouTube<input name="youtube" value="{esc(l["youtube"])}"></label><label>Задание<textarea name="task" maxlength="5000">{esc(l["task"])}</textarea></label><button>Сохранить</button></form></details>' for l in c.execute("SELECT * FROM lessons ORDER BY id"))
+        lessons="".join(admin_lesson(u,l) for l in c.execute("SELECT * FROM lessons ORDER BY id"))
         return page("Управление",f'<a href="/">← Кабинет</a><h1>Управление</h1><section class="panel"><h2>Новый аккаунт</h2>{enroll}</section><section class="panel"><h2>Учебная программа · 49 уроков</h2>{lessons}</section>',u)
+
+def admin_lesson(u,l):
+    lid=l["id"]
+    preview=f'<video class="admin-preview" controls playsinline preload="metadata" src="/lesson/{lid}/preview"></video>' if l["preview"] else '<p>Минутное видео не добавлено.</p>'
+    remove=f'<form action="/admin/lesson/{lid}/preview/delete" method="post">{field(u)}<button class="quiet">Удалить кружок</button></form>' if l["preview"] else ''
+    return f'<details><summary>Модуль {(lid-1)//7+1} · Урок {(lid-1)%7+1} — {esc(l["title"])}</summary><form action="/admin/lesson/{lid}" method="post">{field(u)}<label>Название<input name="title" value="{esc(l["title"])}" required maxlength="120"></label><label>О чём урок<textarea name="summary" maxlength="1500">{esc(l["summary"])}</textarea></label><label>Главная суть<textarea name="essence" maxlength="1500">{esc(l["essence"])}</textarea></label><label>Ссылка YouTube<input name="youtube" value="{esc(l["youtube"])}"></label><label>Задание<textarea name="task" maxlength="5000">{esc(l["task"])}</textarea></label><button>Сохранить урок</button></form><div class="preview-admin"><h3>Видеокружок</h3>{preview}<form action="/admin/lesson/{lid}/preview" method="post" enctype="multipart/form-data">{field(u)}<label>MP4 (H.264, до 90 сек. и 30 МБ)<input type="file" name="video" accept="video/mp4,.mp4" required></label><button>{"Заменить" if l["preview"] else "Загрузить"} кружок</button></form>{remove}</div></details>'
 
 @app.post("/admin/users")
 def enroll(r:Request,csrf_token:str=Form(),name:str=Form(),email:str=Form(),password:str=Form(),role:str=Form(),coach_id:int=Form(0)):
@@ -279,11 +333,64 @@ def enroll(r:Request,csrf_token:str=Form(),name:str=Form(),email:str=Form(),pass
     return RedirectResponse("/admin",303)
 
 @app.post("/admin/lesson/{lid}")
-def edit_lesson(r:Request,lid:int,csrf_token:str=Form(),title:str=Form(),youtube:str=Form(""),task:str=Form("")):
+def edit_lesson(r:Request,lid:int,csrf_token:str=Form(),title:str=Form(),youtube:str=Form(""),task:str=Form(""),summary:str=Form(""),essence:str=Form("")):
     with db() as c:
         u=require(r,c,["owner"]);csrf(u,csrf_token)
-        if not 1<=lid<=49 or not title.strip() or len(title)>120 or len(task)>5000:raise HTTPException(400)
-        c.execute("UPDATE lessons SET title=?,youtube=?,task=? WHERE id=?",(title,youtube_id(youtube),task,lid))
+        if not 1<=lid<=49 or not title.strip() or len(title)>120 or len(task)>5000 or len(summary)>1500 or len(essence)>1500:raise HTTPException(400)
+        c.execute("UPDATE lessons SET title=?,youtube=?,task=?,summary=?,essence=? WHERE id=?",(title.strip(),youtube_id(youtube),task.strip(),summary.strip(),essence.strip(),lid))
+    return RedirectResponse("/admin",303)
+
+def validate_preview(path):
+    # ffprobe is a deployment dependency. Restrict inputs to MP4, local file protocols.
+    try:
+        result=subprocess.run(["ffprobe","-v","error","-protocol_whitelist","file,pipe","-f","mov","-show_entries","format=duration:stream=codec_type,codec_name","-of","json",str(path)],capture_output=True,text=True,timeout=15,check=True)
+        metadata=json.loads(result.stdout)
+        duration=float(metadata["format"]["duration"])
+        codecs=metadata.get("streams",[])
+        if not 0<duration<=PREVIEW_MAX_SECONDS or not any(s.get("codec_type")=="video" and s.get("codec_name")=="h264" for s in codecs) or any(s.get("codec_type")=="audio" and s.get("codec_name")!="aac" for s in codecs):
+            raise ValueError
+    except FileNotFoundError:
+        raise HTTPException(503,"На сервере не установлен ffprobe.")
+    except (subprocess.SubprocessError,ValueError,KeyError,TypeError):
+        raise HTTPException(415,"Нужно видео MP4 (H.264, звук AAC), не больше 90 секунд.")
+
+@app.post("/admin/lesson/{lid}/preview")
+def upload_preview(r:Request,lid:int,csrf_token:str=Form(),video:UploadFile=File()):
+    with db() as c:
+        u=require(r,c,["owner"]);csrf(u,csrf_token)
+        allowed_lesson(c,u,lid)
+    head=video.file.read(32);video.file.seek(0)
+    if Path(video.filename or "").suffix.lower()!=".mp4" or head[4:8]!=b"ftyp":
+        raise HTTPException(415,"Выберите MP4-видео.")
+    filename=uuid.uuid4().hex+".mp4"
+    path=PREVIEWS/filename
+    try:
+        with path.open("xb") as f:
+            total=0
+            while chunk:=video.file.read(1024*1024):
+                total+=len(chunk)
+                if total>PREVIEW_LIMIT: raise HTTPException(413,"Максимум 30 МБ.")
+                f.write(chunk)
+        validate_preview(path)
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            u=require(r,c,["owner"]);csrf(u,csrf_token)
+            old=allowed_lesson(c,u,lid)["preview"]
+            c.execute("UPDATE lessons SET preview=? WHERE id=?",(filename,lid))
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    if old: (PREVIEWS/old).unlink(missing_ok=True)
+    return RedirectResponse("/admin",303)
+
+@app.post("/admin/lesson/{lid}/preview/delete")
+def delete_preview(r:Request,lid:int,csrf_token:str=Form()):
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        u=require(r,c,["owner"]);csrf(u,csrf_token)
+        old=allowed_lesson(c,u,lid)["preview"]
+        c.execute("UPDATE lessons SET preview='' WHERE id=?",(lid,))
+    if old: (PREVIEWS/old).unlink(missing_ok=True)
     return RedirectResponse("/admin",303)
 
 @app.post("/activity")
