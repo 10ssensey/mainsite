@@ -29,7 +29,6 @@ PREVIEWS = DATA / "previews"
 PREVIEWS.mkdir(mode=0o700, exist_ok=True)
 DB = DATA / "portal.sqlite3"
 SECURE = os.environ.get("TENSSENSE_INSECURE_LOCAL") != "1"
-LIMIT = 100 * 1024 * 1024
 PREVIEW_LIMIT = 30 * 1024 * 1024
 PREVIEW_MAX_SECONDS = 90
 TTL = 7 * 86400
@@ -70,6 +69,12 @@ def init():
         for name in ("summary","essence","preview"):
             if name not in columns:
                 c.execute(f"ALTER TABLE lessons ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        user_columns={r["name"] for r in c.execute("PRAGMA table_info(users)")}
+        if "telegram" not in user_columns:
+            c.execute("ALTER TABLE users ADD COLUMN telegram TEXT NOT NULL DEFAULT ''")
+        submission_columns={r["name"] for r in c.execute("PRAGMA table_info(submissions)")}
+        if "source" not in submission_columns:
+            c.execute("ALTER TABLE submissions ADD COLUMN source TEXT NOT NULL DEFAULT 'upload'")
         c.executemany("INSERT OR IGNORE INTO lessons(id,title) VALUES(?,?)",[(i,f"Урок {(i-1)%7+1}") for i in range(1,50)])
 init()
 
@@ -88,13 +93,14 @@ def pw_check(password, saved):
         return hmac.compare_digest(calc,val)
     except ValueError: return False
 
-def add_user(c,email,name,password,role,coach_id=None):
+def add_user(c,email,name,password,role,coach_id=None,telegram=""):
     email=email.strip().lower(); name=name.strip()
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email) or len(email)>254 or not name or len(name)>100 or not 12<=len(password)<=128:
         raise HTTPException(400,"Проверьте почту, имя и пароль (12–128 символов).")
     if role not in ("owner","coach","student"): raise HTTPException(400)
     if role=="student" and coach_id and not c.execute("SELECT 1 FROM users WHERE id=? AND role='coach'",(coach_id,)).fetchone(): raise HTTPException(400)
-    try: c.execute("INSERT INTO users(email,name,password,role,coach_id,created) VALUES(?,?,?,?,?,?)",(email,name,pw_hash(password),role,coach_id,now()))
+    handle=telegram_handle(telegram) if role in ("owner","coach") else ""
+    try: c.execute("INSERT INTO users(email,name,password,role,coach_id,created,telegram) VALUES(?,?,?,?,?,?,?)",(email,name,pw_hash(password),role,coach_id,now(),handle))
     except sqlite3.IntegrityError: raise HTTPException(409,"Почта уже используется.")
 
 def current(r,c):
@@ -173,24 +179,97 @@ def logout(r:Request,csrf_token:str=Form()):
         c.execute("DELETE FROM sessions WHERE token=?",(digest(r.cookies["ts_session"]),))
     response=redirect();response.delete_cookie("ts_session");return response
 
+def telegram_handle(value):
+    value=value.strip()
+    if not value: return ""
+    if value.startswith("@"): value=value[1:]
+    elif value.startswith("https://"):
+        try: parsed=urlparse(value)
+        except ValueError: raise HTTPException(400,"Укажи имя пользователя Telegram.")
+        if parsed.netloc.lower()!="t.me" or parsed.query or parsed.fragment:
+            raise HTTPException(400,"Нужен адрес https://t.me/имя или @имя.")
+        value=parsed.path.strip("/")
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,32}",value):
+        raise HTTPException(400,"Нужен адрес https://t.me/имя или @имя.")
+    return value
+
+def assigned_trainer(c,u):
+    if u["coach_id"]:
+        return c.execute("SELECT id,name,telegram FROM users WHERE id=? AND role='coach'",(u["coach_id"],)).fetchone()
+    return c.execute("SELECT id,name,telegram FROM users WHERE role='owner' ORDER BY id LIMIT 1").fetchone()
+
+def telegram_url(trainer):
+    return f'https://t.me/{trainer["telegram"]}' if trainer and trainer["telegram"] else ""
+
 def next_lesson(c,uid):
     done={x[0] for x in c.execute("SELECT DISTINCT lesson FROM submissions WHERE student=? AND status='approved'",(uid,))}
-    return next((i for i in range(1,50) if i not in done),50),done
+    ids=[x[0] for x in c.execute("SELECT id FROM lessons ORDER BY id")]
+    return next((i for i in ids if i not in done),None),done
+
+def quest_steps(c,active,done):
+    ids=[x[0] for x in c.execute("SELECT id FROM lessons ORDER BY id")]
+    cursor=ids.index(active) if active is not None else len(ids)
+    start=cursor//3*3
+    wave=(ids[start:start+3]+[None,None,None])[:3]
+    complete=sum(i in done for i in wave)
+    step_tiles=[]
+    for pos,i in enumerate(wave,1):
+        if i in done:
+            step_tiles.append(f'<a class="quest-tile quest-done" href="/lesson/{i}"><span class="quest-number">✓</span><span>Шаг {pos}</span><small>Готово</small></a>')
+        elif i is not None and i==active:
+            step_tiles.append(f'<a class="quest-tile quest-current" href="/lesson/{i}" aria-current="step"><span class="quest-number">{pos}</span><span>Шаг {pos}</span><small>Сейчас</small></a>')
+        else:
+            step_tiles.append(f'<div class="quest-tile quest-locked"><span class="quest-number">{pos}</span><span>Шаг {pos}</span><small>Скоро</small></div>')
+    return complete,"".join(step_tiles)
 
 def student(c,u):
     active,done=next_lesson(c,u["id"])
-    module=min(7,(active-1)//7+1)
-    trail=''.join(f'<div class="chapter"><b>Модуль {m}</b><div class="lesson-dots">'+''.join(f'<a class="dot {"done" if i in done else "current" if i==active else "locked"}" {"href=/lesson/"+str(i) if i<=active else ""}>{(i-1)%7+1}</a>' for i in range((m-1)*7+1,m*7+1))+'</div></div>' for m in range(1,8))
+    index=len(done)
+    complete,tiles=quest_steps(c,active,done)
     days=(now()-u["created"])//86400+1
     ntrp=esc(u["ntrp"] or "Не определён")
-    card=f'<h2>Модуль {module} · Урок {(active-1)%7+1}</h2><p>Посмотри урок, выполни задание и отправь видео тренеру.</p><a class="button" href="/lesson/{active}">Продолжить →</a>' if active<=49 else '<h2>Все уроки пройдены!</h2>'
-    return page("Мой путь",f'<div class="eyebrow">ТВОЙ ПРОГРЕСС</div><h1>Привет, {esc(u["name"])}.</h1><div class="stats"><section><small>ИНДЕКС TENSSENSE</small><strong class="skill-index">{len(done)}<em> баллов</em></strong><progress aria-label="Пройдено уроков" value="{len(done)}" max="49"></progress><small class="completed-count">{len(done)} из 49 уроков</small></section><section><small>ДЕНЬ В ПРОГРАММЕ</small><strong>{days}</strong></section><section><small>ВРЕМЯ В КАБИНЕТЕ</small><strong>{u["active_seconds"]//60}<em> мин</em></strong></section><section><small>NTRP</small><strong class="ntrp">{ntrp}</strong></section></div><section class="feature panel">{card}</section><h2>Маршрут обучения</h2><section class="panel">{trail}</section>',u)
+    latest=None
+    if active is not None:
+        l=c.execute("SELECT * FROM lessons WHERE id=?",(active,)).fetchone()
+        latest=c.execute("SELECT status FROM submissions WHERE student=? AND lesson=? ORDER BY id DESC LIMIT 1",(u["id"],active)).fetchone()
+        if latest and latest["status"]=="pending":
+            headline="Шаг на проверке"
+            instruction="Тренер проверит видео. Как только задание принято, откроется следующий шаг."
+            action="Посмотреть задание →"
+        elif latest and latest["status"]=="revision":
+            headline="Ещё одна попытка"
+            instruction="Посмотри обратную связь тренера и попробуй снова."
+            action="Продолжить шаг →"
+        elif l["youtube"]:
+            headline="Сделай один шаг"
+            instruction=l["title"]
+            action="Начать шаг →"
+        else:
+            headline="Следующий шаг готовится"
+            instruction="Тренер добавит материал, и ты сможешь продолжить."
+            action="Посмотреть шаг →"
+        card=f'<h2>{headline}</h2><p>{esc(instruction)}</p><a class="button quest-cta" href="/lesson/{active}">{action}</a>'
+    else:
+        card='<h2>Ты сделал всё на сегодня</h2><p>Следующий шаг появится здесь, когда тренер добавит материал.</p>'
+    victory=""
+    if index and not latest:
+        message="Три шага сделаны. Новый отрезок открыт!" if index%3==0 and active is not None else "Шаг сделан. +1 балл."
+        victory=f'<div class="quest-victory"><span aria-hidden="true">✓</span> {message}</div>' 
+    history=""
+    if done:
+        previous=c.execute("SELECT id,title FROM lessons ORDER BY id DESC").fetchall()
+        items="".join(f'<a href="/lesson/{l["id"]}" class="history-link"><span>✓</span>{esc(l["title"])}</a>' for l in previous if l["id"] in done)
+        history=f'<details class="panel learned-steps"><summary>Пройденные шаги</summary>{items}</details>'
+    return page("Мой путь",f'<div class="quest-home"><div class="quest-hello"><h1>Привет, {esc(u["name"])}.</h1><div class="sense-score"><span>Индекс sense</span><strong class="skill-index">{index}</strong></div></div>{victory}<section class="feature panel quest-focus">{card}</section><section class="panel quest-near"><div class="quest-top"><h2>Твои ближайшие шаги</h2><strong class="quest-count">{complete} из 3</strong></div><div class="quest-tiles">{tiles}</div></section><section class="stats compact-stats"><section><small>ДЕНЬ В ПРОГРАММЕ</small><strong>{days}</strong></section><section><small>ВРЕМЯ В КАБИНЕТЕ</small><strong>{u["active_seconds"]//60}<em> мин</em></strong></section><section><small>NTRP</small><strong class="ntrp">{ntrp}</strong></section></section>{history}</div>',u)
 
 def allowed_lesson(c,u,lesson_id):
-    if not 1<=lesson_id<=49: raise HTTPException(404)
-    if u["role"]=="student" and lesson_id>min(next_lesson(c,u["id"])[0],49):
-        raise HTTPException(403,"Урок пока закрыт.")
-    return c.execute("SELECT * FROM lessons WHERE id=?",(lesson_id,)).fetchone()
+    l=c.execute("SELECT * FROM lessons WHERE id=?",(lesson_id,)).fetchone()
+    if not l: raise HTTPException(404)
+    if u["role"]=="student":
+        active,done=next_lesson(c,u["id"])
+        if lesson_id not in done and lesson_id!=active:
+            raise HTTPException(403,"Сначала сделай текущий шаг.")
+    return l
 
 def preview_player(l):
     if not l["preview"]:
@@ -219,13 +298,32 @@ def lesson(r:Request,lesson_id:int):
         else:
             media='<div class="empty">Тренер ещё не добавил полный видеоурок.</div>'
         subs=c.execute("SELECT * FROM submissions WHERE student=? AND lesson=? ORDER BY id DESC",(u["id"],lesson_id)).fetchall()
-        history=''.join(f'<div class="submission"><b>{ {"approved":"Принято · +1 балл","revision":"На доработку","pending":"На проверке"}[s["status"]] }</b><p>{esc(s["feedback"])}</p><a href="/video/{s["id"]}">Моё видео</a></div>' for s in subs)
-        allow=lesson_id==active and l["youtube"] and not any(s["status"]=="pending" for s in subs)
-        upload=f'<form method="post" enctype="multipart/form-data" action="/lesson/{lesson_id}/submit">{field(u)}<label>Видео задания (MP4, MOV, WebM; до 100 МБ)<input type="file" name="video" accept="video/mp4,video/quicktime,video/webm" required></label><button>Отправить тренеру</button></form>' if allow else ''
+        trainer=assigned_trainer(c,u)
+        tg=telegram_url(trainer)
+        history=""
+        for entry in subs:
+            status={"approved":"Принято · +1 балл","revision":"Попробуй ещё раз","pending":"На проверке"}[entry["status"]]
+            link=f'<a href="/video/{entry["id"]}">Ранее загруженное видео</a>' if entry["source"]=="upload" else ''
+            history+=f'<div class="submission"><b>{status}</b><p>{esc(entry["feedback"])}</p>{link}</div>'
+        current_step=lesson_id==active and bool(l["youtube"])
+        pending=any(entry["status"]=="pending" for entry in subs)
+        send=""
+        if current_step and not pending and tg:
+            send=f'<div class="telegram-send"><a class="button telegram-button" href="{esc(tg)}" target="_blank" rel="noopener noreferrer">Отправить видео тренеру <span aria-hidden="true">↗</span></a><p>В Telegram отправь видео и укажи название урока.</p><form method="post" action="/lesson/{lesson_id}/submit">{field(u)}<button class="quiet">Я отправил видео</button></form></div>'
+        elif current_step and not pending:
+            send='<p>Тренер ещё не указал свой Telegram. Скоро здесь появится кнопка.</p>'
+        elif pending:
+            send=f'<p class="pending-note">Ты отметил, что видео отправлено. Ждём подтверждения тренера.</p>'
+            if tg: send+=f'<a class="text-link" href="{esc(tg)}" target="_blank" rel="noopener noreferrer">Открыть Telegram тренера ↗</a>'
+        if lesson_id in done:
+            if active is not None:
+                send=f'<a class="button quest-cta" href="/lesson/{active}">Следующий шаг →</a>'
+            else:
+                send='<a class="button" href="/">Вернуться в кабинет →</a>'
         points='<span class="point-award awarded">✓ +1 балл получен</span>' if lesson_id in done else '<span class="point-award">+1 балл после сдачи</span>'
         summary=f'<section class="lesson-fact"><h3>О чём урок</h3><p>{esc(l["summary"])}</p></section>' if l["summary"] else ''
         essence=f'<section class="lesson-fact essence"><h3>Главная суть</h3><p>{esc(l["essence"])}</p></section>' if l["essence"] else ''
-        return page(l["title"],f'<a class="back-link" href="/">← Мой путь</a><div class="lesson-heading"><div><div class="eyebrow">МОДУЛЬ {(lesson_id-1)//7+1} / УРОК {(lesson_id-1)%7+1}</div><h1>{esc(l["title"])}</h1></div>{points}</div><section class="panel lesson-overview"><div class="lesson-intro"><div class="preview-block"><h2>Урок за минуту</h2>{preview_player(l)}</div><div class="lesson-copy">{summary}{essence}</div></div></section><section class="panel media full-lesson"><h2>Полный урок</h2>{media}</section><section class="panel"><h2>Задание</h2><p>{esc(l["task"] or "Задание пока не добавлено.")}</p>{upload}{history}</section>',u,lesson_player=True)
+        return page(l["title"],f'<a class="back-link" href="/">← Мой путь</a><div class="lesson-heading"><div><div class="eyebrow">ШАГ {(lesson_id-1)%3+1} ИЗ 3</div><h1>{esc(l["title"])}</h1></div>{points}</div><section class="panel lesson-overview"><div class="lesson-intro"><div class="preview-block"><h2>Урок за минуту</h2>{preview_player(l)}</div><div class="lesson-copy">{summary}{essence}</div></div></section><section class="panel media full-lesson"><h2>Полный урок</h2>{media}</section><section class="panel"><h2>Задание</h2><p>{esc(l["task"] or "Задание пока не добавлено.")}</p>{send}{history}</section>',u,lesson_player=True)
 
 @app.get("/lesson/{lesson_id}/preview")
 def lesson_preview(r:Request,lesson_id:int):
@@ -236,29 +334,23 @@ def lesson_preview(r:Request,lesson_id:int):
         return FileResponse(PREVIEWS/l["preview"],media_type="video/mp4",headers={"Content-Disposition":"inline"})
 
 @app.post("/lesson/{lesson_id}/submit")
-def submit(r:Request,lesson_id:int,csrf_token:str=Form(),video:UploadFile=File()):
+async def submit(r:Request,lesson_id:int):
+    # A student explicitly records the fact of sending the video in Telegram.
+    # No student file upload or automatic Telegram verification in this MVP.
+    if r.headers.get("content-type","").split(";",1)[0].strip().lower()!="application/x-www-form-urlencoded":
+        raise HTTPException(415,"Отправь само видео тренеру в Telegram.")
+    form=await r.form()
+    token=form.get("csrf_token","")
+    if not isinstance(token,str): raise HTTPException(400)
     with db() as c:
-        u=require(r,c,["student"]);csrf(u,csrf_token)
+        c.execute("BEGIN IMMEDIATE")
+        u=require(r,c,["student"]);csrf(u,token)
         active,_=next_lesson(c,u["id"])
         if active!=lesson_id or not c.execute("SELECT 1 FROM lessons WHERE id=? AND youtube!=''",(lesson_id,)).fetchone(): raise HTTPException(403)
+        if not telegram_url(assigned_trainer(c,u)): raise HTTPException(409,"Сначала тренер должен указать свой Telegram.")
         if c.execute("SELECT 1 FROM submissions WHERE student=? AND lesson=? AND status='pending'",(u["id"],lesson_id)).fetchone(): raise HTTPException(409)
-        suffix=Path(video.filename or "").suffix.lower()
-        mime={".mp4":"video/mp4",".mov":"video/quicktime",".webm":"video/webm"}.get(suffix)
-        head=video.file.read(32);video.file.seek(0)
-        if not mime or (suffix==".webm" and not head.startswith(b"\x1a\x45\xdf\xa3")) or (suffix in (".mp4",".mov") and head[4:8]!=b"ftyp"): raise HTTPException(415,"Поддерживаются MP4, MOV и WebM.")
-        filename=uuid.uuid4().hex+suffix;path=UPLOADS/filename
-        try:
-            with path.open("xb") as f:
-                total=0
-                while chunk:=video.file.read(1024*1024):
-                    total+=len(chunk)
-                    if total>LIMIT: raise HTTPException(413,"Максимум 100 МБ.")
-                    f.write(chunk)
-            c.execute("INSERT INTO submissions(student,lesson,file,mime,created) VALUES(?,?,?,?,?)",(u["id"],lesson_id,filename,mime,now()))
-            c.commit()
-        except Exception:
-            path.unlink(missing_ok=True)
-            raise
+        # Keep the legacy filename column unique; Telegram records have no file.
+        c.execute("INSERT INTO submissions(student,lesson,file,mime,created,source) VALUES(?,?,?,?,?,'telegram')",(u["id"],lesson_id,"telegram-"+uuid.uuid4().hex,"",now()))
     return RedirectResponse(f"/lesson/{lesson_id}",303)
 
 def permitted(c,u,s):
@@ -269,7 +361,7 @@ def permitted(c,u,s):
 def video(r:Request,sid:int):
     with db() as c:
         u=require(r,c);s=c.execute("SELECT * FROM submissions WHERE id=?",(sid,)).fetchone()
-        if not s or not permitted(c,u,s): raise HTTPException(404)
+        if not s or s["source"]!="upload" or not permitted(c,u,s) or not (UPLOADS/s["file"]).is_file(): raise HTTPException(404)
         return FileResponse(UPLOADS/s["file"],media_type=s["mime"],headers={"Content-Disposition":"inline"})
 
 def youtube_id(url):
@@ -286,10 +378,22 @@ def coach(c,u):
     owner=u["role"]=="owner"
     users=c.execute("SELECT * FROM users WHERE role='student' AND (? OR coach_id=?) ORDER BY name",(int(owner),u["id"])).fetchall()
     queue=c.execute("SELECT s.*,u.name,l.title FROM submissions s JOIN users u ON s.student=u.id JOIN lessons l ON l.id=s.lesson WHERE s.status='pending' AND (? OR u.coach_id=?) ORDER BY s.created",(int(owner),u["id"])).fetchall()
-    cards=''.join(f'<section class="panel"><h3>{esc(s["name"])} · {esc(s["title"])}</h3><video controls preload="metadata" src="/video/{s["id"]}"></video><form method="post" action="/review/{s["id"]}">{field(u)}<label>Обратная связь<textarea name="feedback" maxlength="4000"></textarea></label><div class="actions"><button name="decision" value="approved">Принять</button><button class="quiet" name="decision" value="revision">На доработку</button></div></form></section>' for s in queue)
-    roster=''.join(f'<div class="student-row"><div><b>{esc(s["name"])}</b><small>Индекс: {len(next_lesson(c,s["id"])[1])} баллов · из 49</small></div><form action="/ntrp/{s["id"]}" method="post">{field(u)}<input aria-label="NTRP" name="rating" value="{esc(s["ntrp"])}" placeholder="NTRP" maxlength="8"><button class="quiet">Сохранить</button></form></div>' for s in users)
+    cards="".join(review_card(u,s) for s in queue)
+    roster=''.join(f'<div class="student-row"><div><b>{esc(s["name"])}</b><small>Индекс sense: {len(next_lesson(c,s["id"])[1])}</small></div><form action="/ntrp/{s["id"]}" method="post">{field(u)}<input aria-label="NTRP" name="rating" value="{esc(s["ntrp"])}" placeholder="NTRP" maxlength="8"><button class="quiet">Сохранить</button></form></div>' for s in users)
     admin='<a class="button" href="/admin">Управление уроками и доступом →</a>' if owner else ''
-    return page("Кабинет тренера",f'<div class="eyebrow">{"ВЛАДЕЛЕЦ" if owner else "ТРЕНЕР"}</div><h1>Кабинет тренера</h1>{admin}<h2>На проверке · {len(queue)}</h2>{cards or "<p>Новых заданий нет.</p>"}<h2>Ученики · {len(users)}</h2><section class="panel">{roster or "Пока нет учеников."}</section>',u)
+    contact=f'<details class="panel"><summary>Мой Telegram</summary><form action="/telegram" method="post">{field(u)}<label>Имя пользователя или ссылка на профиль<input name="telegram" value="{esc(u["telegram"])}" placeholder="@имя"></label><button>Сохранить</button></form></details>'
+    return page("Кабинет тренера",f'<div class="eyebrow">{"ВЛАДЕЛЕЦ" if owner else "ТРЕНЕР"}</div><h1>Кабинет тренера</h1>{admin}{contact}<h2>На проверке · {len(queue)}</h2>{cards or "<p>Новых заданий нет.</p>"}<h2>Ученики · {len(users)}</h2><section class="panel">{roster or "Пока нет учеников."}</section>',u)
+
+def review_card(u,s):
+    medium=f'<video controls preload="metadata" src="/video/{s["id"]}"></video>' if s["source"]=="upload" else '<p>Ученик отметил отправку видео в Telegram. Проверь фактическое видео в переписке, затем прими шаг.</p>'
+    return f'<section class="panel"><h3>{esc(s["name"])} · {esc(s["title"])}</h3>{medium}<form method="post" action="/review/{s["id"]}">{field(u)}<label>Обратная связь<textarea name="feedback" maxlength="4000"></textarea></label><div class="actions"><button name="decision" value="approved">Принять · +1 балл</button><button class="quiet" name="decision" value="revision">На доработку</button></div></form></section>'
+
+@app.post("/telegram")
+def save_my_telegram(r:Request,csrf_token:str=Form(),telegram:str=Form("")):
+    with db() as c:
+        u=require(r,c,["owner","coach"]);csrf(u,csrf_token)
+        c.execute("UPDATE users SET telegram=? WHERE id=?",(telegram_handle(telegram),u["id"]))
+    return redirect()
 
 @app.post("/review/{sid}")
 def review(r:Request,sid:int,csrf_token:str=Form(),decision:str=Form(),feedback:str=Form("")):
@@ -314,9 +418,11 @@ def admin(r:Request):
     with db() as c:
         u=require(r,c,["owner"])
         coaches=''.join(f'<option value="{x["id"]}">{esc(x["name"])}</option>' for x in c.execute("SELECT * FROM users WHERE role='coach'"))
-        enroll=f'<form action="/admin/users" method="post">{field(u)}<label>Роль<select name="role"><option value="student">Ученик</option><option value="coach">Тренер</option></select></label><label>Имя<input name="name" required></label><label>Почта<input type="email" name="email" required></label><label>Начальный пароль (12+ символов)<input type="password" name="password" minlength="12" maxlength="128" required></label><label>Тренер<select name="coach_id"><option value="0">Владелец</option>{coaches}</select></label><button>Создать аккаунт</button></form>'
+        enroll=f'<form action="/admin/users" method="post">{field(u)}<label>Роль<select name="role"><option value="student">Ученик</option><option value="coach">Тренер</option></select></label><label>Имя<input name="name" required></label><label>Почта<input type="email" name="email" required></label><label>Начальный пароль (12+ символов)<input type="password" name="password" minlength="12" maxlength="128" required></label><label>Telegram (для аккаунта тренера)<input name="telegram" placeholder="@имя"></label><label>Тренер<select name="coach_id"><option value="0">Владелец</option>{coaches}</select></label><button>Создать аккаунт</button></form>'
         lessons="".join(admin_lesson(u,l) for l in c.execute("SELECT * FROM lessons ORDER BY id"))
-        return page("Управление",f'<a href="/">← Кабинет</a><h1>Управление</h1><section class="panel"><h2>Новый аккаунт</h2>{enroll}</section><section class="panel"><h2>Учебная программа · 49 уроков</h2>{lessons}</section>',u)
+        contacts="".join(f'<form class="contact-row" action="/admin/telegram/{staff["id"]}" method="post">{field(u)}<label>{esc(staff["name"])} · Telegram<input name="telegram" placeholder="@имя" value="{esc(staff["telegram"])}"></label><button>Сохранить</button></form>' for staff in c.execute("SELECT id,name,telegram FROM users WHERE role IN ('owner','coach') ORDER BY id"))
+        add=f'<form method="post" action="/admin/lesson/new">{field(u)}<label>Название следующего шага<input name="title" maxlength="120" required></label><button>Добавить следующий шаг</button></form>'
+        return page("Управление",f'<a href="/">← Кабинет</a><h1>Управление</h1><section class="panel"><h2>Telegram тренеров</h2>{contacts}</section><section class="panel"><h2>Новый аккаунт</h2>{enroll}</section><section class="panel"><h2>Учебная программа</h2>{lessons}{add}</section>',u)
 
 def admin_lesson(u,l):
     lid=l["id"]
@@ -325,18 +431,37 @@ def admin_lesson(u,l):
     return f'<details><summary>Модуль {(lid-1)//7+1} · Урок {(lid-1)%7+1} — {esc(l["title"])}</summary><form action="/admin/lesson/{lid}" method="post">{field(u)}<label>Название<input name="title" value="{esc(l["title"])}" required maxlength="120"></label><label>О чём урок<textarea name="summary" maxlength="1500">{esc(l["summary"])}</textarea></label><label>Главная суть<textarea name="essence" maxlength="1500">{esc(l["essence"])}</textarea></label><label>Ссылка YouTube<input name="youtube" value="{esc(l["youtube"])}"></label><label>Задание<textarea name="task" maxlength="5000">{esc(l["task"])}</textarea></label><button>Сохранить урок</button></form><div class="preview-admin"><h3>Видеокружок</h3>{preview}<form action="/admin/lesson/{lid}/preview" method="post" enctype="multipart/form-data">{field(u)}<label>MP4 (H.264, до 90 сек. и 30 МБ)<input type="file" name="video" accept="video/mp4,.mp4" required></label><button>{"Заменить" if l["preview"] else "Загрузить"} кружок</button></form>{remove}</div></details>'
 
 @app.post("/admin/users")
-def enroll(r:Request,csrf_token:str=Form(),name:str=Form(),email:str=Form(),password:str=Form(),role:str=Form(),coach_id:int=Form(0)):
+def enroll(r:Request,csrf_token:str=Form(),name:str=Form(),email:str=Form(),password:str=Form(),role:str=Form(),coach_id:int=Form(0),telegram:str=Form("")):
     with db() as c:
         u=require(r,c,["owner"]);csrf(u,csrf_token)
         if role not in ("coach","student"):raise HTTPException(400)
-        add_user(c,email,name,password,role,coach_id or None if role=="student" else None)
+        add_user(c,email,name,password,role,coach_id or None if role=="student" else None,telegram)
+    return RedirectResponse("/admin",303)
+
+@app.post("/admin/telegram/{uid}")
+def save_coach_telegram(r:Request,uid:int,csrf_token:str=Form(),telegram:str=Form("")):
+    with db() as c:
+        u=require(r,c,["owner"]);csrf(u,csrf_token)
+        if not c.execute("UPDATE users SET telegram=? WHERE id=? AND role IN ('owner','coach')",(telegram_handle(telegram),uid)).rowcount:
+            raise HTTPException(404)
+    return RedirectResponse("/admin",303)
+
+@app.post("/admin/lesson/new")
+def add_lesson(r:Request,csrf_token:str=Form(),title:str=Form()):
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        u=require(r,c,["owner"]);csrf(u,csrf_token)
+        if not title.strip() or len(title)>120: raise HTTPException(400)
+        next_id=c.execute("SELECT COALESCE(MAX(id),0)+1 FROM lessons").fetchone()[0]
+        c.execute("INSERT INTO lessons(id,title) VALUES(?,?)",(next_id,title.strip()))
     return RedirectResponse("/admin",303)
 
 @app.post("/admin/lesson/{lid}")
 def edit_lesson(r:Request,lid:int,csrf_token:str=Form(),title:str=Form(),youtube:str=Form(""),task:str=Form(""),summary:str=Form(""),essence:str=Form("")):
     with db() as c:
         u=require(r,c,["owner"]);csrf(u,csrf_token)
-        if not 1<=lid<=49 or not title.strip() or len(title)>120 or len(task)>5000 or len(summary)>1500 or len(essence)>1500:raise HTTPException(400)
+        allowed_lesson(c,u,lid)
+        if not title.strip() or len(title)>120 or len(task)>5000 or len(summary)>1500 or len(essence)>1500:raise HTTPException(400)
         c.execute("UPDATE lessons SET title=?,youtube=?,task=?,summary=?,essence=? WHERE id=?",(title.strip(),youtube_id(youtube),task.strip(),summary.strip(),essence.strip(),lid))
     return RedirectResponse("/admin",303)
 

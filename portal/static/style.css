@@ -43,3 +43,48 @@
 .preview-admin form+form{margin-top:12px}
 @media(max-width:650px){.lesson-heading{flex-direction:column;align-items:flex-start;gap:9px}.lesson-overview{padding:20px}.lesson-intro{grid-template-columns:1fr;gap:25px}.round-player,.preview-placeholder{max-width:230px}.lesson-copy{width:100%}.full-video summary{width:100%}.round-toggle{opacity:1!important;}.is-playing .round-toggle{opacity:.8!important}}
 @media(max-width:650px){.is-playing .round-toggle{top:auto;bottom:13px;left:50%;transform:translateX(-50%);width:36px;height:36px;font-size:14px}}
+
+/* The student sees a short quest, never the full curriculum as a finish line. */
+.quest-home{max-width:840px;margin:0 auto}
+.quest-hello{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:8px 0 24px}
+.quest-hello h1{margin:0;font-size:clamp(29px,5vw,43px)}
+.sense-score{display:flex;flex-direction:column;align-items:center;flex:none;padding:12px 18px;border-radius:15px;background:#1c302b;border:1px solid #58713c}
+.sense-score span{color:#c2cfb6;font-size:11px;line-height:1.4;font-weight:700}
+.sense-score .skill-index{font-size:35px;line-height:1.1;color:var(--lime);font-variant-numeric:tabular-nums}
+.quest-focus{padding:clamp(24px,5vw,42px);min-height:180px}
+.quest-focus h2{font-size:clamp(28px,5vw,40px);line-height:1.1;letter-spacing:-.045em}
+.quest-focus p{font-size:16px;max-width:480px;margin:16px 0 23px}
+.quest-cta{min-width:190px}
+.quest-near{padding:20px 24px}
+.quest-top{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:17px}
+.quest-top h2{font-size:17px;margin:0;letter-spacing:0}
+.quest-count{color:var(--lime);font-size:17px;white-space:nowrap;line-height:1.3}
+.quest-tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.quest-tile{min-height:110px;border:1px solid var(--line);border-radius:14px;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:4px;padding:10px 6px;color:var(--text);font-size:14px;font-weight:650;text-decoration:none;line-height:1.4}
+.quest-number{display:grid;place-items:center;width:38px;height:38px;background:#213241;border-radius:50%;font-size:19px;margin-bottom:4px}
+.quest-tile small{letter-spacing:0;font-weight:500;color:var(--muted)}
+.quest-current{border-color:var(--lime);background:#26382f}
+.quest-current .quest-number{background:var(--lime);color:var(--bg)}
+.quest-current small,.quest-done .quest-number{color:var(--lime)}
+.quest-done .quest-number{background:#294531}
+.quest-locked{opacity:.55}
+.quest-victory{display:flex;align-items:center;gap:10px;padding:12px 16px;border:1px solid #436a3e;border-radius:12px;color:var(--lime);background:#1b352a;font-size:14px;font-weight:650}
+.quest-victory span{display:grid;place-items:center;background:var(--lime);border-radius:50%;width:21px;height:21px;color:var(--bg)}
+.compact-stats{grid-template-columns:repeat(3,minmax(0,1fr));margin-top:20px}
+.compact-stats section{padding:14px 17px}
+.compact-stats small{font-size:10px}
+.compact-stats strong{font-size:22px;margin-bottom:0}
+.compact-stats .ntrp{font-size:16px;overflow-wrap:anywhere}
+.learned-steps{margin-top:20px}
+.learned-steps summary{margin:0}
+.history-link{display:flex;gap:12px;align-items:center;text-decoration:none;padding:12px 0;border-top:1px solid var(--line);color:var(--text)}
+.history-link:first-of-type{margin-top:12px}
+.history-link span{color:var(--lime)}
+.telegram-send{display:flex;flex-direction:column;align-items:flex-start;gap:10px;margin:24px 0}
+.telegram-send p{font-size:13px;margin:0}
+.telegram-send form{margin:2px 0}
+.telegram-button{gap:14px}
+.pending-note{color:var(--lime)}
+.contact-row{border-bottom:1px solid var(--line);padding-bottom:12px}
+.contact-row:last-child{border:0}
+@media(max-width:640px){.quest-home{width:100%}.quest-hello{margin:4px 0 20px}.sense-score{padding:10px 12px}.sense-score .skill-index{font-size:30px}.quest-focus{min-height:0}.quest-cta,.telegram-button{width:100%}.quest-near{padding:16px}.quest-top h2{font-size:15px}.quest-tile{min-height:100px;padding:10px 3px;font-size:13px}.quest-tile small{font-size:10px}.quest-tiles{gap:7px}.compact-stats{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}.compact-stats section{padding:9px}.compact-stats small{font-size:9px;letter-spacing:0}.compact-stats strong{font-size:18px}.compact-stats .ntrp{font-size:13px}}
